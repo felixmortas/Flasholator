@@ -1,0 +1,103 @@
+name: Release Android
+
+# Déclenché uniquement par un tag vX.Y.Z : qualité, puis build signé et envoi sur Google Play.
+on:
+  push:
+    tags: ['v*.*.*']
+
+concurrency:
+  group: release-android-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  FLUTTER_VERSION: '3.47.9'
+  PLAY_TRACK: production
+  PLAY_STATUS: completed
+
+jobs:
+  verify:
+    name: Version, analyse, tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tag égal à la version de pubspec.yaml
+        run: |
+          pub=$(sed -n 's/^version: *\([0-9]*\.[0-9]*\.[0-9]*\).*/\1/p' pubspec.yaml)
+          if [ "$GITHUB_REF_NAME" != "v$pub" ]; then
+            echo "::error::tag $GITHUB_REF_NAME différent de la version pubspec v$pub"
+            exit 1
+          fi
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+      - run: flutter pub get
+      - run: flutter analyze
+      - run: flutter test
+
+  build:
+    name: AAB signé et envoi Google Play
+    needs: verify
+    runs-on: ubuntu-latest
+    env:
+      KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+      KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+      KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+      STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Secrets présents
+        env:
+          SERVICE_ACCOUNT_JSON: ${{ secrets.SERVICE_ACCOUNT_JSON }}
+        run: |
+          for name in KEYSTORE_BASE64 KEY_ALIAS KEY_PASSWORD STORE_PASSWORD SERVICE_ACCOUNT_JSON; do
+            if [ -z "${!name}" ]; then
+              echo "::error::secret $name absent"
+              exit 1
+            fi
+          done
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Keystore
+        run: echo "$KEYSTORE_BASE64" | base64 --decode > android/app/keystore.jks
+
+      - run: flutter pub get
+
+      - name: Construire l'AAB
+        run: flutter build appbundle --release
+
+      - name: Vérifier la signature
+        run: |
+          aab=build/app/outputs/bundle/release/app-release.aab
+          out=$(jarsigner -verify -verbose -certs "$aab" 2>&1) || { echo "$out"; echo "::error::jarsigner a échoué"; exit 1; }
+          echo "$out" | grep -q "jar verified" || { echo "::error::signature AAB invalide"; exit 1; }
+          if echo "$out" | grep -q "CN=Android Debug"; then
+            echo "::error::AAB signé avec la clé de debug"
+            exit 1
+          fi
+
+      # Pas d'upload-artifact : l'AAB reste sur le runner et part directement vers Google Play.
+      - name: Envoi Google Play
+        uses: r0adkll/upload-google-play@v1
+        with:
+          serviceAccountJsonPlainText: ${{ secrets.SERVICE_ACCOUNT_JSON }}
+          packageName: com.felinx18.flasholator
+          releaseFiles: build/app/outputs/bundle/release/app-release.aab
+          track: ${{ env.PLAY_TRACK }}
+          status: ${{ env.PLAY_STATUS }}
+          whatsNewDirectory: play-release-notes
